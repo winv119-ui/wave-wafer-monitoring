@@ -167,6 +167,19 @@ class WaferViT(nn.Module):
         cls_out = self.norm(x[:, 0])
         return self.head(cls_out)
 
+def _extract_state_dict(ckpt):
+    if isinstance(ckpt, dict):
+        for key in ["model_state_dict", "state_dict", "model", "net", "weights"]:
+            if key in ckpt and isinstance(ckpt[key], dict):
+                return ckpt[key]
+    return ckpt
+
+def _clean_key(k):
+    for prefix in ["module.", "model.", "net.", "vit."]:
+        if k.startswith(prefix):
+            k = k[len(prefix):]
+    return k
+
 @st.cache_resource
 def load_all_models():
     pth_files = sorted(glob.glob("*.pth"))
@@ -174,8 +187,9 @@ def load_all_models():
     for path in pth_files:
         try:
             ckpt = torch.load(path, map_location=DEVICE, weights_only=False)
-            state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+            raw_sd = _extract_state_dict(ckpt)
             cfg = ckpt.get("model_config", {}) if isinstance(ckpt, dict) else {}
+
             model = WaferViT(
                 img_size=cfg.get("img_size", 64),
                 patch_size=cfg.get("patch_size", 8),
@@ -187,15 +201,45 @@ def load_all_models():
                 mlp_ratio=cfg.get("mlp_ratio", 2.0),
                 dropout=cfg.get("dropout", 0.1)
             ).to(DEVICE)
-            model.load_state_dict(state_dict)
+
+            target_sd = model.state_dict()
+            mapped_sd = {}
+
+            for k, v in raw_sd.items():
+                ck = _clean_key(k)
+                if ck in target_sd and target_sd[ck].shape == v.shape:
+                    mapped_sd[ck] = v
+                elif k in target_sd and target_sd[k].shape == v.shape:
+                    mapped_sd[k] = v
+
+            for k, v in raw_sd.items():
+                ck = _clean_key(k)
+                if ck.endswith(".self_attn.in_proj_weight"):
+                    base = ck[:-len(".in_proj_weight")]
+                    d = v.shape[1]
+                    q_w, k_w, v_w = v[0:d], v[d:2*d], v[2*d:3*d]
+                    for part, w_part in [("q_proj_weight", q_w), ("k_proj_weight", k_w), ("v_proj_weight", v_w)]:
+                        tk = f"{base}.{part}"
+                        if tk in target_sd and target_sd[tk].shape == w_part.shape:
+                            mapped_sd[tk] = w_part
+                elif ck.endswith(".self_attn.in_proj_bias"):
+                    base = ck[:-len(".in_proj_bias")]
+                    d = v.shape[0] // 3
+                    q_b, k_b, v_b = v[0:d], v[d:2*d], v[2*d:3*d]
+                    for part, b_part in [("q_proj_bias", q_b), ("k_proj_bias", k_b), ("v_proj_bias", v_b)]:
+                        tk = f"{base}.{part}"
+                        if tk in target_sd and target_sd[tk].shape == b_part.shape:
+                            mapped_sd[tk] = b_part
+
+            model.load_state_dict(mapped_sd, strict=False)
             model.eval()
             loaded_models[os.path.basename(path)] = model
+
+            if len(mapped_sd) == 0:
+                st.sidebar.warning(f"{os.path.basename(path)}: 일치하는 가중치가 없어 기본 초기화 상태로 로드됨")
         except Exception as e:
             st.sidebar.warning(f"{path} 로드 실패: {e}")
     return loaded_models
-
-models_dict = load_all_models()
-
 # ==============================================================================
 # 4. 사이드바 (라인/설비 설정, 알람 임계치, 메뉴, 데이터 초기화)
 # ==============================================================================
